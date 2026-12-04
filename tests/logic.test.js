@@ -30,6 +30,29 @@ assert.deepStrictEqual(ctx.getAccounts_(props({ QUINYX_API_KEY_Gent: ' b ', QUIN
 assert.throws(() => ctx.getAccounts_(props({})));
 console.log('accounts ok');
 
+// ---- break on another shift of the same person that day counts (the example from the schedule) ----
+const sh = (o) => Object.assign({}, base, o);
+const split = ctx.auditItems_([
+  sh({ persId: '1', badgeNo: 'P1', begTime: '09:00:00', endTime: '10:26:00' }),                                   // parking guide
+  sh({ persId: '1', badgeNo: 'P1', begTime: '10:26:00', endTime: '17:13:00' }),                                   // route 6.78h, no own break
+  sh({ persId: '1', badgeNo: 'P1', begTime: '17:13:00', endTime: '19:20:00', begBreak: '17:30:00', endBreak: '17:45:00' }), // damage check with the 15 min break
+  sh({ persId: '2', badgeNo: 'P2', begTime: '10:26:00', endTime: '17:13:00' }),                                   // other person: no break at all
+  sh({ persId: '3', badgeNo: 'P3', begTime: '10:00:00', endTime: '17:00:00' }),                                   // break only on the NEXT day
+  sh({ persId: '3', badgeNo: 'P3', begDate: '2026-10-11', endDate: '2026-10-11', begTime: '10:00:00', endTime: '12:00:00', begBreak: '11:00:00', endBreak: '11:15:00' }),
+  sh({ begTime: '10:00:00', endTime: '17:00:00' }),                                                               // no person id ...
+  sh({ begTime: '10:00:00', endTime: '12:00:00', begBreak: '11:00:00', endBreak: '11:15:00' }),                   // ... never merged with another unidentified shift
+], 6, 15);
+assert.deepStrictEqual(split.rows.filter(r => r.issue === 'missing_break').map(r => r.badgeNo || 'none').sort(), ['P2', 'P3', 'none']);
+assert.strictEqual(split.rows.filter(r => r.badgeNo === 'P1').length, 0); // route is no longer flagged
+assert.strictEqual(split.missing, 3);
+// a break of 30 on the day's other shift is still reported blue on that shift
+const blue = ctx.auditItems_([
+  sh({ persId: '1', badgeNo: 'P1', begTime: '09:00:00', endTime: '15:30:00' }),
+  sh({ persId: '1', badgeNo: 'P1', begTime: '15:30:00', endTime: '17:00:00', begBreak: '16:00:00', endBreak: '16:30:00' }),
+], 6, 15);
+assert.deepStrictEqual(blue.rows.map(r => r.issue), ['break_not_expected']);
+console.log('split-shift ok');
+
 // ---- period: 7 days Friday-Thursday, ending on the most recent Thursday before today ----
 const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 const per = (y, m, d) => { const r = ctx.periodRange_(new Date(y, m - 1, d)); return ymd(r.from) + '..' + ymd(r.to); };

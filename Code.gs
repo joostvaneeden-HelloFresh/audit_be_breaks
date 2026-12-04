@@ -4,7 +4,8 @@
  * Weekly runs never overlap and leave no gap.
  * It produces:
  *  1. A new Google Sheet with a single colour-coded overview of that week:
- *       RED  = shift of 6 hours or longer without a break (missing break)
+ *       RED  = shift of 6 hours or longer where the person has no break planned on ANY of their shifts that day
+ *              (missing break). A break on another shift of the same person on the same day counts.
  *       BLUE = shift with a break whose total is not 15 minutes (longer or shorter)
  *  2. A fixed trend Sheet (id in Script Property TREND_SHEET_ID; if the property is empty a new Sheet
  *     "Quinyx break audit - missing breaks trend" is created on the first run and its id stored there). Tab "Total" plus one tab per hub; each run adds one row per week
@@ -331,16 +332,27 @@ function toMs_(date, time) {
 
 function auditItems_(items, minHours, expectedBreak) {
   expectedBreak = expectedBreak == null ? 15 : expectedBreak;
-  const rows = [];
+  const rows = [], work = [];
   let skipped = 0;
   items.forEach(f => {
     // leave / days off are not work shifts
     if (f.isFreeDay === 'true' || f.approvedLeave === 'true' ||
         (f.leaveReasonId || '0') !== '0' || f.productiveTime === 'false') { skipped++; return; }
+    work.push(f);
+  });
+
+  // A break planned on any shift of a person counts for all of that person's shifts that day (by start date),
+  // e.g. a 6.8h route directly followed by a 1.9h damage check that carries the break.
+  // A shift without any person id gets its own key, so unrelated shifts are never merged.
+  const dayKey = (f, i) => (f.persId || f.badgeNo ? (f.persId || f.badgeNo) + '|' + f.begDate : '#' + i);
+  const dayBreak = {};
+  work.forEach((f, i) => { const k = dayKey(f, i); dayBreak[k] = (dayBreak[k] || 0) + breakMinutes_(f); });
+
+  work.forEach((f, i) => {
     const start = toMs_(f.begDate, f.begTime), end = toMs_(f.endDate, f.endTime);
     const hours = (end - start) / 3600000;
     const brk = breakMinutes_(f);
-    const issue = hours >= minHours && brk <= 0 ? 'missing_break'
+    const issue = hours >= minHours && dayBreak[dayKey(f, i)] <= 0 ? 'missing_break'
                 : brk > 0 && Math.round(brk * 100) / 100 !== expectedBreak ? 'break_not_expected' : null;
     if (!issue) return;
     rows.push({

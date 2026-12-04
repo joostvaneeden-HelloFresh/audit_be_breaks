@@ -20,6 +20,9 @@
  *        QUINYX_API_KEY_Kluisbergen
  *        QUINYX_API_KEY_Houthalen
  *     (optional) FOLDER_ID = Drive folder where the trend Sheet is created
+ *     (optional) MANAGERS_<hub> = comma-separated emails of the hub manager(s), e.g. MANAGERS_Brussel.
+ *       Only hubs with this property get a manager mail (weekly summary, trend and the shifts without a break).
+ *       Test it first with testManagerMails(): it only sends those mails and writes nothing to the trend Sheet.
  *     (optional) RECIPIENTS = comma-separated emails that get the report, e.g. anna@x.nl, jan@x.be
  *  2. Run runAudit() once manually and click through the authorization.
  *  3. Set the schedule yourself: Triggers (clock icon) > Add Trigger > function runAudit > Time-driven.
@@ -84,6 +87,14 @@ function runAudit() {
     Logger.log('Trend sheet failed: ' + e.message);
   }
 
+  // Manager mails (only hubs with a MANAGERS_<hub> property); a failure here must not stop the rest.
+  try {
+    sendHubMails_(props, perHub, result.rows, fromStr, toStr, { audit: ss.getUrl(), trend: trendUrl });
+  } catch (e) {
+    errors.push('Manager mails: ' + e.message);
+    Logger.log('Manager mails failed: ' + e.message);
+  }
+
   const recipients = props.getProperty('RECIPIENTS');
   if (recipients) {
     const xlsx = UrlFetchApp.fetch(
@@ -98,7 +109,7 @@ function runAudit() {
       attachments: [xlsx],
     });
   }
-  if (errors.filter(e => e.indexOf('Trend sheet') !== 0).length === accounts.length) throw new Error('All accounts failed: ' + errors.join(' | '));
+  if (errors.filter(e => e.indexOf('Trend sheet') !== 0 && e.indexOf('Manager mails') !== 0).length === accounts.length) throw new Error('All accounts failed: ' + errors.join(' | '));
   return summary;
 }
 
@@ -226,17 +237,19 @@ function backfillTrend() {
   return summary;
 }
 
+/** Reads the rows of a trend tab by header name, so older layouts (e.g. with a missing_pct column) still load correctly. */
+function readTrendRows_(sheet, columns) {
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const values = sheet.getRange(1, 1, sheet.getLastRow(), sheet.getLastColumn()).getValues();
+  const header = values[0];
+  return values.slice(1).map(v => {
+    const o = {}; columns.forEach(c => { const i = header.indexOf(c); o[c] = i < 0 ? '' : v[i]; }); return o;
+  });
+}
+
 /** Merges newRows into the tab's existing rows, rewrites the tab and redraws its chart (missing_break per week). */
 function updateTrendTab_(sheet, columns, newRows) {
-  let existing = [];
-  if (sheet.getLastRow() > 1) {
-    // read by header name, so older layouts (e.g. with a missing_pct column) still load correctly
-    const values = sheet.getRange(1, 1, sheet.getLastRow(), sheet.getLastColumn()).getValues();
-    const header = values[0];
-    existing = values.slice(1).map(v => {
-      const o = {}; columns.forEach(c => { const i = header.indexOf(c); o[c] = i < 0 ? '' : v[i]; }); return o;
-    });
-  }
+  const existing = readTrendRows_(sheet, columns);
   const rows = newRows.length ? mergeWeeks_(existing, newRows) : existing;
   sheet.getCharts().forEach(c => sheet.removeChart(c));
   sheet.clear();
@@ -257,6 +270,102 @@ function updateTrendTab_(sheet, columns, newRows) {
     .setOption('hAxis', { title: 'Week starting' })
     .setOption('width', 640).setOption('height', 320)
     .setPosition(2, columns.length + 2, 0, 0).build());
+}
+
+// ---------- Manager mails ----------
+
+const MAIL_MAX_SHIFTS = 50; // longest list of shifts in one mail
+
+/**
+ * Pure: builds the mail for one hub. current/history rows are trend rows (week_from, week_to, shifts_checked, missing_break);
+ * history may or may not contain the current week. missingRows are the red rows of this hub (from auditItems_).
+ */
+function buildHubMail_(hub, current, history, missingRows, links, hasChart) {
+  const weeks = mergeWeeks_(history, [current]);
+  const prev = weeks.filter(w => String(w.week_from) < String(current.week_from)).pop();
+  const n = current.missing_break;
+  let change = 'no previous week yet';
+  if (prev) {
+    const d = n - prev.missing_break;
+    change = `previous week: ${prev.missing_break} (${d === 0 ? 'unchanged' : (d < 0 ? 'down ' : 'up ') + Math.abs(d)})`;
+  }
+  const headline = `${n} shift${n === 1 ? '' : 's'} of ${CONFIG.MIN_HOURS}h or longer without a break, out of ${current.shifts_checked} shifts checked (${change}).`;
+  const recent = weeks.slice(-6);
+  const shown = missingRows.slice(0, MAIL_MAX_SHIFTS);
+  const more = missingRows.length - shown.length;
+  const e = escapeXml_;
+
+  const text = [`Break audit ${hub}, ${current.week_from} to ${current.week_to}`, '', headline, '',
+    'Last weeks (missing breaks):', ...recent.map(w => `  ${w.week_from} to ${w.week_to}: ${w.missing_break} of ${w.shifts_checked} shifts`), '',
+    n ? 'Shifts without a break:' : 'No shifts without a break this week.',
+    ...shown.map(r => `  ${r.badgeNo}  ${r.start} - ${r.end}  ${r.gross_hours}h  ${r.categoryName}`),
+    ...(more > 0 ? [`  ... and ${more} more (see the Sheet)`] : []), '',
+    links.audit ? 'Full overview: ' + links.audit : '', links.trend ? 'Trend: ' + links.trend : ''].filter(l => l !== null).join('\n');
+
+  const th = 'style="text-align:left;padding:4px 10px;border-bottom:1px solid #ccc;background:#f3f3f3"';
+  const td = 'style="padding:4px 10px;border-bottom:1px solid #eee"';
+  const html = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#222">
+<h2 style="margin:0 0 4px">Break audit ${e(hub)}</h2>
+<div style="color:#666;margin-bottom:12px">${e(current.week_from)} to ${e(current.week_to)}</div>
+<p style="font-size:16px"><b>${e(headline)}</b></p>
+${hasChart ? '<p><img src="cid:chart" alt="Missing breaks per week"></p>' : ''}
+<p><b>Last weeks</b></p>
+<table style="border-collapse:collapse"><tr><th ${th}>Week</th><th ${th}>Shifts checked</th><th ${th}>Without a break</th></tr>
+${recent.map(w => `<tr><td ${td}>${e(w.week_from)} to ${e(w.week_to)}</td><td ${td}>${w.shifts_checked}</td><td ${td}>${w.missing_break}</td></tr>`).join('')}
+</table>
+${n ? `<p><b>Shifts without a break</b></p>
+<table style="border-collapse:collapse"><tr><th ${th}>Badge</th><th ${th}>Start</th><th ${th}>End</th><th ${th}>Hours</th><th ${th}>Category</th></tr>
+${shown.map(r => `<tr><td ${td}>${e(r.badgeNo)}</td><td ${td}>${e(r.start)}</td><td ${td}>${e(r.end)}</td><td ${td}>${r.gross_hours}</td><td ${td}>${e(r.categoryName)}</td></tr>`).join('')}
+</table>${more > 0 ? `<p>... and ${more} more (see the Sheet).</p>` : ''}` : '<p>No shifts without a break this week.</p>'}
+<p style="color:#666">${links.audit ? `<a href="${e(links.audit)}">Full overview</a>` : ''}${links.audit && links.trend ? ' &middot; ' : ''}${links.trend ? `<a href="${e(links.trend)}">Trend</a>` : ''}</p>
+</div>`;
+  return { subject: `Break audit ${hub} ${current.week_from} to ${current.week_to}: ${n} without a break`, text, html };
+}
+
+/**
+ * Sends one mail per hub that has a MANAGERS_<hub> property. entries = [{hub, row}] (week rows), rows = all audit rows
+ * (with .account = hub). Does not write to the trend Sheet; history comes from the hub's tab plus the current week.
+ */
+function sendHubMails_(props, entries, rows, fromStr, toStr, links) {
+  const all = props.getProperties();
+  const targets = entries.filter(en => (all['MANAGERS_' + en.hub] || '').trim());
+  if (!targets.length) return;
+  const idStr = props.getProperty('TREND_SHEET_ID');
+  const trendSs = idStr ? SpreadsheetApp.openById(idStr) : null;
+  targets.forEach(en => {
+    const sheet = trendSs && trendSs.getSheetByName(en.hub);
+    const missing = rows.filter(r => r.account === en.hub && r.issue === 'missing_break');
+    let blob = null;
+    try { const charts = sheet ? sheet.getCharts() : []; if (charts.length) blob = charts[0].getBlob().setName('chart.png'); }
+    catch (e) { Logger.log('Chart for ' + en.hub + ' not attached: ' + e.message); }
+    const mail = buildHubMail_(en.hub, en.row, readTrendRows_(sheet, TREND_COLUMNS), missing, links, !!blob);
+    const msg = { to: all['MANAGERS_' + en.hub].trim(), subject: mail.subject, body: mail.text, htmlBody: mail.html };
+    if (blob) msg.inlineImages = { chart: blob };
+    MailApp.sendEmail(msg);
+    Logger.log(`Manager mail for ${en.hub} sent to ${msg.to}`);
+  });
+}
+
+/**
+ * TEST: audits only the hubs that have a MANAGERS_<hub> property and sends only those manager mails.
+ * Creates no audit Sheet, does not touch the trend Sheet and does not mail RECIPIENTS.
+ */
+function testManagerMails() {
+  const props = PropertiesService.getScriptProperties();
+  const all = props.getProperties();
+  const accounts = getAccounts_(props).filter(a => (all['MANAGERS_' + a.label] || '').trim());
+  if (!accounts.length) throw new Error('No MANAGERS_<hub> property found (e.g. MANAGERS_Brussel = your email)');
+  const period = periodRange_(new Date());
+  const fromStr = fmtDate_(period.from), toStr = fmtDate_(period.to);
+  const entries = [], rows = [];
+  accounts.forEach(acc => {
+    const r = auditItems_(fetchSchedules_(acc.key, fromStr, toStr), CONFIG.MIN_HOURS, CONFIG.EXPECTED_BREAK_MINUTES);
+    r.rows.forEach(row => { row.account = acc.label; rows.push(row); });
+    entries.push({ hub: acc.label, row: weekRow_(fromStr, toStr, r.total - r.skipped, r.missing) });
+  });
+  const trendId = props.getProperty('TREND_SHEET_ID');
+  sendHubMails_(props, entries, rows, fromStr, toStr, { audit: '', trend: trendId ? SpreadsheetApp.openById(trendId).getUrl() : '' });
+  return `Test mails sent for: ${accounts.map(a => a.label).join(', ')} (${fromStr} to ${toStr})`;
 }
 
 /** Debug: saves the raw response of each account to Drive to check field names. */

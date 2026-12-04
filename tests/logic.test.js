@@ -2,7 +2,7 @@
 const fs = require('fs'), assert = require('assert');
 const src = fs.readFileSync(__dirname + '/../Code.gs', 'utf8');
 global.Logger = { log() {} };
-const ctx = new Function(src + '; return {auditItems_, breakMinutes_, COLUMNS, getAccounts_, backfillPeriods_, periodRange_, weekRow_, totalRow_, mergeWeeks_};')();
+const ctx = new Function(src + '; return {auditItems_, breakMinutes_, COLUMNS, getAccounts_, buildHubMail_, backfillPeriods_, periodRange_, weekRow_, totalRow_, mergeWeeks_};')();
 const base = { begDate: '2026-10-10', endDate: '2026-10-10', begBreak: '00:00:00', endBreak: '00:00:00',
   leaveReasonId: '0', productiveTime: 'true', isFreeDay: 'false', approvedLeave: 'false' };
 const it = (o) => Object.assign({}, base, o);
@@ -89,3 +89,24 @@ assert.strictEqual(per(2026, 11, 13), bp[bp.length - 1].from + '..' + bp[bp.leng
 const lastTo = bp[bp.length - 1].to;
 assert.strictEqual(per(2026, 11, 20).split('..')[0], ymd(new Date(Date.parse(lastTo + 'T00:00:00Z') + 86400000 + 12 * 3600000)));
 console.log('backfill ok');
+
+// ---- manager mail ----
+const cur = ctx.weekRow_('2026-11-06', '2026-11-12', 120, 3);
+const hist = [ctx.weekRow_('2026-10-30', '2026-11-05', 110, 5), ctx.weekRow_('2026-11-06', '2026-11-12', 120, 3)]; // already contains current
+const miss = [{ badgeNo: 'B<1>', start: '2026-11-07 08:00', end: '2026-11-07 15:00', gross_hours: 7, categoryName: 'Route (Electric)' }];
+const m = ctx.buildHubMail_('Brussel', cur, hist, miss, { audit: 'https://a?x=1&y=2', trend: 'https://t' }, true);
+assert.ok(m.subject.includes('Brussel') && m.subject.includes('3 without a break'));
+assert.ok(m.text.includes('3 shifts of 6h or longer without a break, out of 120 shifts checked (previous week: 5 (down 2))'));
+assert.ok(m.html.includes('B&lt;1&gt;') && !m.html.includes('B<1>'));          // escaped
+assert.ok(m.html.includes('cid:chart') && m.html.includes('https://a?x=1&amp;y=2'));
+assert.strictEqual((m.html.match(/<tr>/g) || []).length, (1 + 2) + (1 + 1));  // weeks table: header + 2 weeks; shifts table: header + 1 shift
+// history without the current week gives the same previous-week comparison; first week has no comparison
+assert.ok(ctx.buildHubMail_('Brussel', cur, [hist[0]], miss, {}, false).text.includes('previous week: 5'));
+assert.ok(!ctx.buildHubMail_('Brussel', cur, [], miss, {}, false).html.includes('cid:chart'));
+assert.ok(ctx.buildHubMail_('Brussel', cur, [], miss, {}, false).text.includes('no previous week yet'));
+// nothing missing -> no shift table; many shifts are capped
+const none = ctx.buildHubMail_('Brussel', ctx.weekRow_('2026-11-06', '2026-11-12', 10, 0), [], [], {}, false);
+assert.ok(none.text.includes('No shifts without a break this week.') && !none.html.includes('>Badge<'));
+const many = Array.from({ length: 60 }, (_, i) => Object.assign({}, miss[0], { badgeNo: 'B' + i }));
+assert.ok(ctx.buildHubMail_('Brussel', cur, hist, many, {}, false).text.includes('... and 10 more'));
+console.log('mail ok');
